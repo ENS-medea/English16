@@ -51,6 +51,8 @@ export default function App() {
   const [manarQaraStepId, setManarQaraStepId] = useState<string | null>(null);
 
   const [slotImages, setSlotImages] = useState<Record<SlotId, SlotImage[]>>(EMPTY_SLOT_IMAGES);
+  const [isLoadingState, setIsLoadingState] = useState(true);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   // Admin auth token kept strictly in React memory (never localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -61,11 +63,17 @@ export default function App() {
       ? crypto.randomUUID()
       : `sess_${Math.random().toString(36).slice(2)}`
   );
+  const lastSyncTimestampRef = useRef<number>(0);
 
-  const applySyncNavigation = useCallback((syncState: SyncNavigationState) => {
+  const applySyncNavigation = useCallback((syncState: SyncNavigationState, force = false) => {
     if (syncState.sourceSessionId === sessionIdRef.current) {
+      lastSyncTimestampRef.current = Math.max(lastSyncTimestampRef.current, syncState.updatedAt);
       return;
     }
+    if (!force && syncState.updatedAt <= lastSyncTimestampRef.current) {
+      return;
+    }
+    lastSyncTimestampRef.current = syncState.updatedAt;
     setCurrentPage(syncState.currentPage);
     setAhlamStepId(syncState.ahlamStepId);
     setAlaaNodeId((syncState.alaaNodeId as AlaaNode['id'] | null) ?? null);
@@ -73,32 +81,50 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  useEffect(() => {
-    let isMounted = true;
+  const fetchInitialState = useCallback(async () => {
+    setIsLoadingState(true);
+    setServerError(null);
+    try {
+      const resp = await fetch('/api/state');
+      const text = await resp.text();
+      let data: {
+        slotImages?: Record<SlotId, SlotImage[]>;
+        syncState?: SyncNavigationState;
+        error?: string;
+      } = {};
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error(`استجابة غير صالحة من الخادم (${resp.status}).`);
+      }
 
-    fetch('/api/state')
-      .then((res) => res.json())
-      .then(
-        (data: {
-          slotImages?: Record<SlotId, SlotImage[]>;
-          syncState?: SyncNavigationState;
-          imgbbConfigured?: boolean;
-        }) => {
-          if (!isMounted) return;
-          if (data.slotImages) {
-            setSlotImages(data.slotImages);
-          }
-          if (data.syncState) {
-            setCurrentPage(data.syncState.currentPage);
-            setAhlamStepId(data.syncState.ahlamStepId);
-            setAlaaNodeId((data.syncState.alaaNodeId as AlaaNode['id'] | null) ?? null);
-            setManarQaraStepId(data.syncState.manarQaraStepId);
-          }
-        }
-      )
-      .catch(() => {
-        // Initial load error handled silently; SSE will retry
-      });
+      if (!resp.ok) {
+        throw new Error(data.error || `تعذر تحميل البيانات من الخادم (${resp.status}).`);
+      }
+
+      if (data.slotImages) {
+        setSlotImages(data.slotImages);
+      }
+      if (data.syncState) {
+        lastSyncTimestampRef.current = data.syncState.updatedAt;
+        setCurrentPage(data.syncState.currentPage);
+        setAhlamStepId(data.syncState.ahlamStepId);
+        setAlaaNodeId((data.syncState.alaaNodeId as AlaaNode['id'] | null) ?? null);
+        setManarQaraStepId(data.syncState.manarQaraStepId);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'تعذر الاتصال بالخادم لتحميل البيانات.';
+      setServerError(msg);
+    } finally {
+      setIsLoadingState(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchInitialState();
 
     const evtSource = new EventSource('/api/sync/stream');
 
@@ -108,23 +134,24 @@ export default function App() {
           slotImages?: Record<SlotId, SlotImage[]>;
           syncState?: SyncNavigationState;
         };
+        setServerError(null);
         if (parsed.slotImages) {
           setSlotImages(parsed.slotImages);
         }
         if (parsed.syncState) {
-          applySyncNavigation(parsed.syncState);
+          applySyncNavigation(parsed.syncState, false);
         }
       } catch {
-        // Ignore malformed payloads
+        // Ignore malformed SSE payloads
       }
     });
 
     evtSource.addEventListener('navigation', (event) => {
       try {
         const syncState = JSON.parse((event as MessageEvent).data) as SyncNavigationState;
-        applySyncNavigation(syncState);
+        applySyncNavigation(syncState, true);
       } catch {
-        // Ignore malformed payloads
+        // Ignore malformed SSE payloads
       }
     });
 
@@ -137,39 +164,69 @@ export default function App() {
           setSlotImages(payload.slotImages);
         }
       } catch {
-        // Ignore malformed payloads
+        // Ignore malformed SSE payloads
       }
     });
 
+    evtSource.onerror = () => {
+      // Browser EventSource automatically retries; surface subtle notice only if initial load also failed
+    };
+
     return () => {
-      isMounted = false;
       evtSource.close();
     };
-  }, [applySyncNavigation]);
+  }, [applySyncNavigation, fetchInitialState]);
+
+  const handleSessionExpired = useCallback((reason?: string) => {
+    setAdminToken(null);
+    setServerError(reason || 'انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً.');
+  }, []);
 
   const broadcastNavigationIfAdmin = useCallback(
-    (next: {
+    async (next: {
       currentPage: PageView;
       ahlamStepId: string | null;
       alaaNodeId: AlaaNode['id'] | null;
       manarQaraStepId: string | null;
     }) => {
       if (!adminToken) return;
-      fetch('/api/sync/navigate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({
-          ...next,
-          sourceSessionId: sessionIdRef.current,
-        }),
-      }).catch(() => {
-        // Ignore transient network errors
-      });
+      try {
+        const resp = await fetch('/api/sync/navigate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            ...next,
+            sourceSessionId: sessionIdRef.current,
+          }),
+        });
+
+        if (resp.status === 401) {
+          handleSessionExpired('انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً لمزامنة الأجهزة.');
+          return;
+        }
+
+        if (!resp.ok) {
+          const body = (await resp.json().catch(() => ({}))) as { error?: string };
+          setServerError(body.error || 'تعذر مزامنة الحركة مع الخادم.');
+          return;
+        }
+
+        const data = (await resp.json()) as { syncState?: SyncNavigationState };
+        if (data.syncState) {
+          lastSyncTimestampRef.current = Math.max(
+            lastSyncTimestampRef.current,
+            data.syncState.updatedAt
+          );
+        }
+        setServerError(null);
+      } catch {
+        setServerError('تعذر الاتصال بالخادم لمزامنة التنقل مع الأجهزة الأخرى.');
+      }
     },
-    [adminToken]
+    [adminToken, handleSessionExpired]
   );
 
   const navigateToPage = (page: PageView) => {
@@ -190,12 +247,12 @@ export default function App() {
     setAlaaNodeId(next.alaaNodeId);
     setManarQaraStepId(next.manarQaraStepId);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    broadcastNavigationIfAdmin(next);
+    void broadcastNavigationIfAdmin(next);
   };
 
   const handleSelectAhlamStep = (stepId: string | null) => {
     setAhlamStepId(stepId);
-    broadcastNavigationIfAdmin({
+    void broadcastNavigationIfAdmin({
       currentPage: 'ahlam',
       ahlamStepId: stepId,
       alaaNodeId,
@@ -205,7 +262,7 @@ export default function App() {
 
   const handleSelectAlaaNode = (nodeId: AlaaNode['id'] | null) => {
     setAlaaNodeId(nodeId);
-    broadcastNavigationIfAdmin({
+    void broadcastNavigationIfAdmin({
       currentPage: 'alaa',
       ahlamStepId,
       alaaNodeId: nodeId,
@@ -215,7 +272,7 @@ export default function App() {
 
   const handleSelectManarQaraStep = (stepId: string | null) => {
     setManarQaraStepId(stepId);
-    broadcastNavigationIfAdmin({
+    void broadcastNavigationIfAdmin({
       currentPage: 'manar-qara',
       ahlamStepId,
       alaaNodeId,
@@ -232,14 +289,26 @@ export default function App() {
           Authorization: `Bearer ${adminToken}`,
         },
       });
-      if (resp.ok) {
-        const data = (await resp.json()) as { images?: SlotImage[] };
-        if (data.images) {
-          setSlotImages((prev) => ({ ...prev, [slotId]: data.images! }));
-        }
+
+      if (resp.status === 401) {
+        handleSessionExpired('انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً.');
+        return;
       }
+
+      const data = (await resp.json().catch(() => ({}))) as {
+        images?: SlotImage[];
+        error?: string;
+      };
+
+      if (!resp.ok || !data.images) {
+        setServerError(data.error || 'تعذر حذف الصورة من الخادم.');
+        return;
+      }
+
+      setSlotImages((prev) => ({ ...prev, [slotId]: data.images! }));
+      setServerError(null);
     } catch {
-      // Ignore transient errors
+      setServerError('تعذر الاتصال بالخادم أثناء حذف الصورة.');
     }
   };
 
@@ -270,6 +339,38 @@ export default function App() {
           {adminToken ? 'إدارة الصور' : 'تسجيل الدخول'}
         </button>
       </div>
+
+      {/* Explicit Server / Network Error Notice */}
+      {serverError && (
+        <div
+          role="alert"
+          className="w-full max-w-2xl mx-auto mb-6 p-4 border border-black bg-neutral-50 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <p className="text-xs sm:text-sm text-black leading-relaxed">{serverError}</p>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void fetchInitialState()}
+              className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-white bg-black hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={() => setServerError(null)}
+              className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-black bg-white border border-black hover:bg-neutral-100 rounded-lg transition-colors cursor-pointer"
+            >
+              إخفاء
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isLoadingState && (
+        <div className="w-full max-w-md mx-auto mb-4 text-center text-xs text-neutral-500">
+          جاري تحميل البيانات...
+        </div>
+      )}
 
       <AnimatePresence mode="wait">
         {currentPage === 'home' && (
@@ -316,7 +417,7 @@ export default function App() {
               memberName="منار شميني"
               images={slotImages['manar-shmini']}
               isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => handleDeleteImage('manar-shmini', imageId)}
+              onDeleteImage={(imageId) => void handleDeleteImage('manar-shmini', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -340,7 +441,7 @@ export default function App() {
               onSelectStep={handleSelectAhlamStep}
               images={slotImages.ahlam}
               isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => handleDeleteImage('ahlam', imageId)}
+              onDeleteImage={(imageId) => void handleDeleteImage('ahlam', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -360,7 +461,7 @@ export default function App() {
               onSelectNode={handleSelectAlaaNode}
               images={slotImages.alaa}
               isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => handleDeleteImage('alaa', imageId)}
+              onDeleteImage={(imageId) => void handleDeleteImage('alaa', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -379,7 +480,7 @@ export default function App() {
               memberName="فارس كعوان"
               images={slotImages.fares}
               isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => handleDeleteImage('fares', imageId)}
+              onDeleteImage={(imageId) => void handleDeleteImage('fares', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -399,7 +500,7 @@ export default function App() {
               onSelectItem={handleSelectManarQaraStep}
               images={slotImages['manar-qara']}
               isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => handleDeleteImage('manar-qara', imageId)}
+              onDeleteImage={(imageId) => void handleDeleteImage('manar-qara', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -411,7 +512,11 @@ export default function App() {
         adminToken={adminToken}
         slotImages={slotImages}
         onClose={() => setIsAdminModalOpen(false)}
-        onAuthenticated={(token) => setAdminToken(token)}
+        onAuthenticated={(token) => {
+          setAdminToken(token);
+          setServerError(null);
+        }}
+        onSessionExpired={(reason) => handleSessionExpired(reason)}
         onLogout={handleLogout}
         onImageAdded={(slotId, images) =>
           setSlotImages((prev) => ({ ...prev, [slotId]: images }))

@@ -8,16 +8,35 @@ interface SlotImagesGalleryProps {
   onDeleteImage?: (imageId: string) => void;
 }
 
+function isSafeImageUrl(url: string): boolean {
+  if (url.startsWith('https://')) {
+    try {
+      return new URL(url).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  return /^\/uploads\/[a-f0-9-]+\.(png|jpg|jpeg|webp|gif)$/.test(url);
+}
+
 export function SlotImagesGallery({
   images,
   isAdmin = false,
   onDeleteImage,
 }: SlotImagesGalleryProps) {
+  const [loadedIds, setLoadedIds] = useState<Record<string, boolean>>({});
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
 
   if (images.length === 0) {
     return null;
   }
+
+  const handleRetry = (imageId: string) => {
+    setFailedIds((prev) => ({ ...prev, [imageId]: false }));
+    setLoadedIds((prev) => ({ ...prev, [imageId]: false }));
+    setRetryVersions((prev) => ({ ...prev, [imageId]: (prev[imageId] ?? 0) + 1 }));
+  };
 
   return (
     <section
@@ -27,9 +46,13 @@ export function SlotImagesGallery({
       <div className="flex flex-col gap-6">
         {images.map((image, index) => {
           const isFailed = Boolean(failedIds[image.id]);
-          const isSafeUrl =
-            image.url.startsWith('https://') ||
-            /^\/uploads\/[a-f0-9-]+\.(png|jpg|jpeg|webp|gif)$/.test(image.url);
+          const isLoaded = Boolean(loadedIds[image.id]);
+          const isSafeUrl = isSafeImageUrl(image.url);
+          const retryCount = retryVersions[image.id] ?? 0;
+          const resolvedSrc =
+            retryCount > 0
+              ? `${image.url}${image.url.includes('?') ? '&' : '?'}retry=${retryCount}`
+              : image.url;
 
           return (
             <motion.figure
@@ -44,21 +67,48 @@ export function SlotImagesGallery({
               className="bg-white border border-black rounded-xl overflow-hidden"
             >
               {isSafeUrl && !isFailed ? (
-                <img
-                  src={image.url}
-                  alt={image.caption || `صورة رقم ${index + 1}`}
-                  referrerPolicy="no-referrer"
-                  onError={() =>
-                    setFailedIds((prev) => ({
-                      ...prev,
-                      [image.id]: true,
-                    }))
-                  }
-                  className="w-full h-auto max-h-[520px] object-contain bg-neutral-50 block"
-                />
+                <div className="relative bg-neutral-50 min-h-[160px] flex items-center justify-center">
+                  {!isLoaded && (
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-0 flex items-center justify-center bg-neutral-50 text-xs text-neutral-500"
+                    >
+                      جاري تحميل الصورة...
+                    </div>
+                  )}
+                  <img
+                    ref={(el) => {
+                      if (el && el.complete && el.naturalWidth > 0 && !isLoaded) {
+                        setLoadedIds((prev) => ({ ...prev, [image.id]: true }));
+                      }
+                    }}
+                    src={resolvedSrc}
+                    alt={image.caption || `صورة رقم ${index + 1}`}
+                    referrerPolicy="no-referrer"
+                    onLoad={() => {
+                      setLoadedIds((prev) => ({ ...prev, [image.id]: true }));
+                    }}
+                    onError={() => {
+                      setLoadedIds((prev) => ({ ...prev, [image.id]: true }));
+                      setFailedIds((prev) => ({ ...prev, [image.id]: true }));
+                    }}
+                    className={`w-full h-auto max-h-[520px] object-contain block transition-opacity duration-200 ${
+                      isLoaded ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  />
+                </div>
               ) : (
-                <div className="w-full min-h-[180px] bg-neutral-50 flex items-center justify-center p-6 text-sm text-neutral-600">
-                  تعذر عرض الصورة
+                <div className="w-full min-h-[180px] bg-neutral-50 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                  <p className="text-sm text-neutral-700">تعذر تحميل الصورة</p>
+                  {isSafeUrl && (
+                    <button
+                      type="button"
+                      onClick={() => handleRetry(image.id)}
+                      className="min-h-[36px] px-3.5 py-1.5 text-xs font-medium text-black bg-white border border-black rounded-lg hover:bg-black hover:text-white transition-colors cursor-pointer"
+                    >
+                      إعادة المحاولة
+                    </button>
+                  )}
                 </div>
               )}
 

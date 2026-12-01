@@ -137,15 +137,25 @@ function loadPersistedState(): PersistedAppState {
       slotImages,
       syncState,
     };
-  } catch {
+  } catch (err) {
+    console.error('Failed to load persisted state:', err);
     return createDefaultState();
   }
 }
 
-function savePersistedState(state: PersistedAppState): void {
+function ensureStorageReady(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  fs.accessSync(DATA_DIR, fs.constants.R_OK | fs.constants.W_OK);
+  fs.accessSync(UPLOADS_DIR, fs.constants.R_OK | fs.constants.W_OK);
+}
+
+function savePersistedState(state: PersistedAppState): void {
+  ensureStorageReady();
   const tmpFile = `${STATE_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
   fs.renameSync(tmpFile, STATE_FILE);
@@ -268,37 +278,84 @@ function sanitizeOptionalId(value: unknown): string | null {
   return trimmed;
 }
 
-function parseBase64Image(input: string): { base64Data: string; ext: string } | null {
-  const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/.exec(
+function hasValidImageSignature(buffer: Buffer, ext: string): boolean {
+  if (buffer.length < 12) return false;
+  if (ext === 'png') {
+    return (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    );
+  }
+  if (ext === 'jpg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (ext === 'gif') {
+    return (
+      buffer[0] === 0x47 &&
+      buffer[1] === 0x49 &&
+      buffer[2] === 0x46 &&
+      buffer[3] === 0x38
+    );
+  }
+  if (ext === 'webp') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function parseBase64Image(
+  input: string
+): { base64Data: string; ext: string; buffer: Buffer } | null {
+  const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(
     input.trim()
   );
   if (!match) return null;
-  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
-  const base64Data = match[2];
-  // Limit decoded size to ~8MB
+  const rawExt = match[1].toLowerCase();
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+  const base64Data = match[2].replace(/\s+/g, '');
+
   const approxBytes = Math.floor((base64Data.length * 3) / 4);
-  if (approxBytes === 0 || approxBytes > 8 * 1024 * 1024) {
+  if (approxBytes === 0 || approxBytes > 15 * 1024 * 1024) {
     return null;
   }
-  return { base64Data, ext };
+
+  const buffer = Buffer.from(base64Data, 'base64');
+  if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+    return null;
+  }
+  if (!hasValidImageSignature(buffer, ext)) {
+    return null;
+  }
+  return { base64Data, ext, buffer };
 }
 
 async function startServer() {
-  const app = express();
-  app.use(express.json({ limit: '12mb' }));
-
-  if (!fs.existsSync(UPLOADS_DIR)) {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  try {
+    ensureStorageReady();
+  } catch (err) {
+    console.error('Storage directory permission check failed:', err);
   }
+
+  const app = express();
+  app.use(express.json({ limit: '25mb' }));
+
   app.use(
     '/uploads',
     express.static(UPLOADS_DIR, {
-      fallthrough: false,
+      fallthrough: true,
       setHeaders: (res) => {
         res.setHeader('X-Content-Type-Options', 'nosniff');
       },
     })
   );
+  app.use('/uploads', (_req, res) => {
+    res.status(404).json({ error: 'الصورة غير موجودة.' });
+  });
 
   app.get('/api/auth/status', (req, res) => {
     const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
@@ -325,11 +382,15 @@ async function startServer() {
       return;
     }
 
-    appState.adminPasscodeHash = hashPasscodeScrypt(passcode);
-    savePersistedState(appState);
-
-    const token = issueToken();
-    res.json({ token });
+    try {
+      appState.adminPasscodeHash = hashPasscodeScrypt(passcode);
+      savePersistedState(appState);
+      const token = issueToken();
+      res.json({ token });
+    } catch (err) {
+      console.error('Failed to persist admin setup:', err);
+      res.status(500).json({ error: 'تعذر حفظ كلمة المرور على الخادم. تحقق من صلاحيات الكتابة.' });
+    }
   });
 
   app.post('/api/auth/login', (req, res) => {
@@ -430,11 +491,15 @@ async function startServer() {
       sourceSessionId,
     };
 
-    appState.syncState = nextSync;
-    savePersistedState(appState);
-
-    broadcastSse('navigation', nextSync);
-    res.json({ syncState: nextSync });
+    try {
+      appState.syncState = nextSync;
+      savePersistedState(appState);
+      broadcastSse('navigation', nextSync);
+      res.json({ syncState: nextSync });
+    } catch (err) {
+      console.error('Failed to persist navigation sync:', err);
+      res.status(500).json({ error: 'تعذر حفظ حالة التنقل على الخادم.' });
+    }
   });
 
   app.post('/api/upload-image', requireAdmin, async (req, res) => {
@@ -448,7 +513,8 @@ async function startServer() {
     const parsedImage = parseBase64Image(imageInput);
     if (!parsedImage) {
       res.status(400).json({
-        error: 'يرجى اختيار صورة صالحة (PNG / JPG / WEBP / GIF) بحجم لا يتجاوز 8 ميجابايت.',
+        error:
+          'الملف غير صالح أو يتجاوز 15 ميجابايت. الأنواع المسموحة: PNG وJPG وWEBP وGIF.',
       });
       return;
     }
@@ -472,18 +538,28 @@ async function startServer() {
             'Content-Type': 'application/x-www-form-urlencoded',
           },
           body: formBody.toString(),
+          signal: AbortSignal.timeout(20000),
         });
 
-        const uploadJson = (await uploadResp.json()) as {
+        const rawRespText = await uploadResp.text();
+        let uploadJson: {
           success?: boolean;
           data?: { url?: string; display_url?: string };
           error?: { message?: string };
-        };
+        } = {};
+        try {
+          uploadJson = JSON.parse(rawRespText);
+        } catch {
+          res.status(502).json({
+            error: `استجابة غير متوقعة من خادم ImgBB (الحالة ${uploadResp.status}).`,
+          });
+          return;
+        }
 
         const directUrl = uploadJson?.data?.display_url || uploadJson?.data?.url;
         if (!uploadResp.ok || !uploadJson?.success || !directUrl) {
           res.status(502).json({
-            error: uploadJson?.error?.message || 'تعذر رفع الصورة إلى ImgBB.',
+            error: uploadJson?.error?.message || 'تعذر رفع الصورة إلى ImgBB. تحقق من مفتاح API.',
           });
           return;
         }
@@ -495,14 +571,14 @@ async function startServer() {
         }
         storedUrl = parsedUrl.toString();
       } else {
+        ensureStorageReady();
         const fileName = `${crypto.randomUUID()}.${parsedImage.ext}`;
         const targetPath = path.resolve(UPLOADS_DIR, fileName);
         if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
           res.status(400).json({ error: 'مسار الحفظ غير صالح.' });
           return;
         }
-        const buffer = Buffer.from(parsedImage.base64Data, 'base64');
-        fs.writeFileSync(targetPath, buffer);
+        fs.writeFileSync(targetPath, parsedImage.buffer);
         storedUrl = `/uploads/${fileName}`;
       }
 
@@ -524,8 +600,14 @@ async function startServer() {
       });
 
       res.json({ image: newImage, images: appState.slotImages[typedSlot] });
-    } catch {
-      res.status(502).json({ error: 'حدث خطأ أثناء رفع وحفظ الصورة.' });
+    } catch (err) {
+      console.error('Upload image error:', err);
+      const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+      res.status(502).json({
+        error: isTimeout
+          ? 'انتهت مهلة الاتصال أثناء رفع الصورة. يرجى المحاولة مجدداً.'
+          : 'حدث خطأ أثناء رفع وحفظ الصورة على الخادم.',
+      });
     }
   });
 
@@ -537,32 +619,48 @@ async function startServer() {
       return;
     }
 
-    const typedSlot = slotId as SlotId;
-    const target = appState.slotImages[typedSlot].find((img) => img.id === imageId);
-    if (target && target.url.startsWith('/uploads/')) {
-      const fileName = path.basename(target.url);
-      const targetPath = path.resolve(UPLOADS_DIR, fileName);
-      if (targetPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(targetPath)) {
-        try {
+    try {
+      const typedSlot = slotId as SlotId;
+      const target = appState.slotImages[typedSlot].find((img) => img.id === imageId);
+      if (target && target.url.startsWith('/uploads/')) {
+        const fileName = path.basename(target.url);
+        const targetPath = path.resolve(UPLOADS_DIR, fileName);
+        if (targetPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(targetPath)) {
           fs.unlinkSync(targetPath);
-        } catch {
-          // Ignore file removal error
         }
       }
+
+      appState.slotImages[typedSlot] = appState.slotImages[typedSlot].filter(
+        (img) => img.id !== imageId
+      );
+      savePersistedState(appState);
+
+      broadcastSse('images_update', {
+        slotId: typedSlot,
+        images: appState.slotImages[typedSlot],
+        slotImages: appState.slotImages,
+      });
+
+      res.json({ images: appState.slotImages[typedSlot] });
+    } catch (err) {
+      console.error('Delete image error:', err);
+      res.status(500).json({ error: 'تعذر حذف الصورة من الخادم.' });
     }
+  });
 
-    appState.slotImages[typedSlot] = appState.slotImages[typedSlot].filter(
-      (img) => img.id !== imageId
-    );
-    savePersistedState(appState);
-
-    broadcastSse('images_update', {
-      slotId: typedSlot,
-      images: appState.slotImages[typedSlot],
-      slotImages: appState.slotImages,
-    });
-
-    res.json({ images: appState.slotImages[typedSlot] });
+  // Ensure /api/* errors always return JSON instead of Express HTML error pages
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('API middleware error:', err);
+    const errObj = err as { type?: string; status?: number };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'حجم البيانات المرسلة كبير جداً. يرجى اختيار صورة أصغر.' });
+      return;
+    }
+    if (errObj?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'صيغة البيانات المرسلة غير صالحة.' });
+      return;
+    }
+    res.status(500).json({ error: 'حدث خطأ داخلي في الخادم.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
