@@ -1,0 +1,6 @@
+{
+  "name": "Learning by doing (Experiential learning)",
+  "description": "تطبيق ويب تفاعلي باللغة العربية يستعرض مفهوم التعلم بالممارسة (Experiential Learning) ومراحله وأمثلته التطبيقية وفريق البحث.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
