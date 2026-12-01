@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
+import { auth, formatFirebaseErrorAr, googleProvider } from '../firebase';
+import { uploadSlotImageToFirebase } from '../services/firebaseAppService';
 import { MEMBER_SLOTS, type SlotId, type SlotImage } from '../types/app';
 
 interface LoginAndAdminModalProps {
   isOpen: boolean;
-  adminToken: string | null;
+  currentUser: User | null;
+  isAdmin: boolean;
+  isCheckingAdmin: boolean;
   slotImages: Record<SlotId, SlotImage[]>;
   onClose: () => void;
-  onAuthenticated: (token: string) => void;
-  onSessionExpired: (reason?: string) => void;
-  onLogout: () => void;
-  onImageAdded: (slotId: SlotId, images: SlotImage[]) => void;
-  onDeleteImage: (slotId: SlotId, imageId: string) => Promise<void>;
+  onDeleteImage: (slotId: SlotId, image: SlotImage) => Promise<void>;
   onNavigateToSlot: (slotId: SlotId) => void;
 }
 
@@ -23,15 +24,10 @@ const ALLOWED_IMAGE_MIME = new Set([
   'image/gif',
 ]);
 
-async function readApiJson<T>(resp: Response): Promise<T & { error?: string }> {
-  const text = await resp.text();
-  try {
-    return JSON.parse(text) as T & { error?: string };
-  } catch {
-    return {
-      error: `تعذر قراءة استجابة الخادم (الحالة ${resp.status}).`,
-    } as T & { error?: string };
-  }
+interface PreparedImageUpload {
+  blob: Blob;
+  previewUrl: string;
+  ext: 'png' | 'jpg' | 'webp' | 'gif';
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -49,19 +45,32 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-async function prepareImageForUpload(file: File): Promise<string> {
-  const rawDataUrl = await readFileAsDataUrl(file);
-  const mime = file.type.toLowerCase();
+function resolveExtensionFromMime(mime: string): 'png' | 'jpg' | 'webp' | 'gif' {
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/webp') return 'webp';
+  if (mime === 'image/gif') return 'gif';
+  return 'jpg';
+}
 
-  // Keep animated GIFs intact if within size limit
+async function prepareImageForFirebaseUpload(file: File): Promise<PreparedImageUpload> {
+  const mime = file.type.toLowerCase();
+  const rawDataUrl = await readFileAsDataUrl(file);
+
   if (mime === 'image/gif' && file.size <= 10 * 1024 * 1024) {
-    return rawDataUrl;
+    return {
+      blob: file,
+      previewUrl: rawDataUrl,
+      ext: 'gif',
+    };
   }
 
-  // Normalize non-standard image types or compress large photos (> 2.5MB) smoothly
   const needsOptimization = !ALLOWED_IMAGE_MIME.has(mime) || file.size > 2.5 * 1024 * 1024;
   if (!needsOptimization) {
-    return rawDataUrl;
+    return {
+      blob: file,
+      previewUrl: rawDataUrl,
+      ext: resolveExtensionFromMime(mime),
+    };
   }
 
   return new Promise((resolve) => {
@@ -84,41 +93,61 @@ async function prepareImageForUpload(file: File): Promise<string> {
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve(rawDataUrl);
+        resolve({
+          blob: file,
+          previewUrl: rawDataUrl,
+          ext: resolveExtensionFromMime(mime),
+        });
         return;
       }
+
       ctx.drawImage(img, 0, 0, width, height);
       const outputMime = mime === 'image/png' ? 'image/png' : 'image/jpeg';
-      const compressed = canvas.toDataURL(outputMime, 0.88);
-      resolve(compressed);
+      const outputExt = outputMime === 'image/png' ? 'png' : 'jpg';
+      const previewUrl = canvas.toDataURL(outputMime, 0.88);
+
+      canvas.toBlob(
+        (convertedBlob) => {
+          if (convertedBlob) {
+            resolve({ blob: convertedBlob, previewUrl, ext: outputExt });
+          } else {
+            resolve({
+              blob: file,
+              previewUrl: rawDataUrl,
+              ext: resolveExtensionFromMime(mime),
+            });
+          }
+        },
+        outputMime,
+        0.88
+      );
     };
-    img.onerror = () => resolve(rawDataUrl);
+    img.onerror = () =>
+      resolve({
+        blob: file,
+        previewUrl: rawDataUrl,
+        ext: resolveExtensionFromMime(mime),
+      });
     img.src = rawDataUrl;
   });
 }
 
 export function LoginAndAdminModal({
   isOpen,
-  adminToken,
+  currentUser,
+  isAdmin,
+  isCheckingAdmin,
   slotImages,
   onClose,
-  onAuthenticated,
-  onSessionExpired,
-  onLogout,
-  onImageAdded,
   onDeleteImage,
   onNavigateToSlot,
 }: LoginAndAdminModalProps) {
-  const [passcodeConfigured, setPasscodeConfigured] = useState<boolean | null>(null);
-  const [isCheckingAuthStatus, setIsCheckingAuthStatus] = useState(false);
-  const [authStatusError, setAuthStatusError] = useState<string | null>(null);
-  const [passcodeInput, setPasscodeInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
-  const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
 
   const [selectedSlotId, setSelectedSlotId] = useState<SlotId>('manar-shmini');
   const [caption, setCaption] = useState('');
-  const [selectedFileData, setSelectedFileData] = useState<string | null>(null);
+  const [preparedFile, setPreparedFile] = useState<PreparedImageUpload | null>(null);
   const [selectedFileName, setSelectedFileName] = useState<string>('');
   const [isPreparingFile, setIsPreparingFile] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -130,34 +159,11 @@ export function LoginAndAdminModal({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const checkAuthStatus = useCallback(async () => {
-    setIsCheckingAuthStatus(true);
-    setAuthStatusError(null);
-    try {
-      const resp = await fetch('/api/auth/status');
-      const data = await readApiJson<{ configured?: boolean }>(resp);
-      if (!resp.ok) {
-        setAuthStatusError(data.error || 'تعذر التحقق من حالة الخادم.');
-        return;
-      }
-      setPasscodeConfigured(Boolean(data.configured));
-    } catch {
-      setAuthStatusError('تعذر الاتصال بالخادم. تأكد من عمل الخادم ثم أعد المحاولة.');
-    } finally {
-      setIsCheckingAuthStatus(false);
-    }
-  }, []);
-
   useEffect(() => {
     if (!isOpen) return;
     setAuthError(null);
-    setPasscodeInput('');
     setUploadStatus(null);
-
-    if (!adminToken) {
-      void checkAuthStatus();
-    }
-  }, [isOpen, adminToken, checkAuthStatus]);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -170,36 +176,26 @@ export function LoginAndAdminModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setAuthError(null);
-    if (!passcodeInput.trim()) {
-      setAuthError('يرجى إدخال كلمة المرور.');
-      return;
-    }
-
-    setIsSubmittingAuth(true);
+    setIsSigningIn(true);
     try {
-      const endpoint = passcodeConfigured === false ? '/api/auth/setup' : '/api/auth/login';
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput.trim() }),
-      });
-
-      const data = await readApiJson<{ token?: string }>(resp);
-      if (!resp.ok || !data.token) {
-        setAuthError(data.error || 'تعذر تسجيل الدخول.');
-        return;
-      }
-
-      setPasscodeConfigured(true);
-      setPasscodeInput('');
-      onAuthenticated(data.token);
-    } catch {
-      setAuthError('حدث خطأ في الشبكة أثناء الاتصال بالخادم.');
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      setAuthError(formatFirebaseErrorAr(error, 'تعذر إتمام تسجيل الدخول عبر Google.'));
     } finally {
-      setIsSubmittingAuth(false);
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    setUploadStatus(null);
+    try {
+      await signOut(auth);
+      onClose();
+    } catch (error) {
+      setAuthError(formatFirebaseErrorAr(error, 'تعذر تسجيل الخروج.'));
     }
   };
 
@@ -207,7 +203,7 @@ export function LoginAndAdminModal({
     setUploadStatus(null);
     const file = e.target.files?.[0];
     if (!file) {
-      setSelectedFileData(null);
+      setPreparedFile(null);
       setSelectedFileName('');
       return;
     }
@@ -217,7 +213,7 @@ export function LoginAndAdminModal({
         type: 'error',
         message: 'يرجى اختيار ملف صورة صالح فقط (PNG أو JPG أو WEBP أو GIF).',
       });
-      setSelectedFileData(null);
+      setPreparedFile(null);
       setSelectedFileName('');
       return;
     }
@@ -227,22 +223,22 @@ export function LoginAndAdminModal({
         type: 'error',
         message: 'حجم الصورة يتجاوز الحد الأقصى المسموح (20 ميجابايت).',
       });
-      setSelectedFileData(null);
+      setPreparedFile(null);
       setSelectedFileName('');
       return;
     }
 
     setIsPreparingFile(true);
     try {
-      const preparedDataUrl = await prepareImageForUpload(file);
-      setSelectedFileData(preparedDataUrl);
+      const prepared = await prepareImageForFirebaseUpload(file);
+      setPreparedFile(prepared);
       setSelectedFileName(file.name);
     } catch {
       setUploadStatus({
         type: 'error',
         message: 'تعذر قراءة ملف الصورة المختار. يرجى اختيار صورة أخرى.',
       });
-      setSelectedFileData(null);
+      setPreparedFile(null);
       setSelectedFileName('');
     } finally {
       setIsPreparingFile(false);
@@ -251,8 +247,8 @@ export function LoginAndAdminModal({
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
-    if (!selectedFileData) {
+    if (!currentUser || !isAdmin) return;
+    if (!preparedFile) {
       setUploadStatus({ type: 'error', message: 'يرجى اختيار صورة أولاً.' });
       return;
     }
@@ -260,36 +256,14 @@ export function LoginAndAdminModal({
     setIsUploading(true);
     setUploadStatus(null);
     try {
-      const resp = await fetch('/api/upload-image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({
-          slotId: selectedSlotId,
-          imageBase64: selectedFileData,
-          caption: caption.trim(),
-        }),
+      await uploadSlotImageToFirebase({
+        slotId: selectedSlotId,
+        blob: preparedFile.blob,
+        ext: preparedFile.ext,
+        caption,
       });
 
-      const data = await readApiJson<{ images?: SlotImage[] }>(resp);
-
-      if (resp.status === 401) {
-        onSessionExpired('انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً.');
-        return;
-      }
-
-      if (!resp.ok || !data.images) {
-        setUploadStatus({
-          type: 'error',
-          message: data.error || 'تعذر رفع الصورة إلى الخادم.',
-        });
-        return;
-      }
-
-      onImageAdded(selectedSlotId, data.images);
-      setSelectedFileData(null);
+      setPreparedFile(null);
       setSelectedFileName('');
       setCaption('');
       if (fileInputRef.current) {
@@ -297,23 +271,28 @@ export function LoginAndAdminModal({
       }
       setUploadStatus({
         type: 'success',
-        message: 'تم رفع الصورة وحفظها ومزامنتها لجميع الأجهزة.',
+        message: 'تم رفع الصورة وحفظها في Firebase ومزامنتها لجميع الأجهزة.',
       });
-    } catch {
+    } catch (error) {
       setUploadStatus({
         type: 'error',
-        message: 'تعذر الاتصال بالخادم أثناء رفع الصورة. تأكد من استقرار الشبكة.',
+        message: formatFirebaseErrorAr(error, 'تعذر رفع الصورة وحفظها في Firebase.'),
       });
     } finally {
       setIsUploading(false);
     }
   };
 
-  const handleDeleteClick = async (imageId: string) => {
-    setDeletingImageId(imageId);
+  const handleDeleteClick = async (image: SlotImage) => {
+    setDeletingImageId(image.id);
     setUploadStatus(null);
     try {
-      await onDeleteImage(selectedSlotId, imageId);
+      await onDeleteImage(selectedSlotId, image);
+    } catch (error) {
+      setUploadStatus({
+        type: 'error',
+        message: formatFirebaseErrorAr(error, 'تعذر حذف الصورة من قاعدة البيانات.'),
+      });
     } finally {
       setDeletingImageId(null);
     }
@@ -349,11 +328,7 @@ export function LoginAndAdminModal({
             {/* Header */}
             <div className="flex items-center justify-between gap-4 pb-4 border-b border-neutral-200">
               <h2 id="admin-modal-title" className="text-lg sm:text-xl font-bold text-black">
-                {adminToken
-                  ? 'لوحة الإدارة وإضافة الصور'
-                  : passcodeConfigured === false
-                    ? 'إعداد كلمة مرور الإدارة'
-                    : 'تسجيل الدخول'}
+                {currentUser && isAdmin ? 'لوحة الإدارة وإضافة الصور' : 'تسجيل الدخول'}
               </h2>
 
               <button
@@ -365,85 +340,68 @@ export function LoginAndAdminModal({
               </button>
             </div>
 
-            {!adminToken ? (
-              isCheckingAuthStatus ? (
-                <div className="py-10 text-center text-sm text-neutral-600">
-                  جاري الاتصال بالخادم...
-                </div>
-              ) : authStatusError ? (
-                <div className="mt-6 space-y-4">
+            {!currentUser ? (
+              <div className="mt-6 space-y-5">
+                <p className="text-sm text-neutral-700 leading-relaxed">
+                  سجّل الدخول بحساب Google المعتمد للإدارة لإضافة الصور أو حذفها ومزامنة التنقل بين
+                  جميع الأجهزة المتصلة عبر Firebase.
+                </p>
+
+                {authError && (
                   <div
                     role="alert"
                     className="p-3.5 border border-black bg-neutral-100 text-sm text-black rounded-lg leading-relaxed"
                   >
-                    {authStatusError}
+                    {authError}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void checkAuthStatus()}
-                    className="w-full min-h-[44px] px-4 py-2 text-sm font-medium text-white bg-black hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer"
-                  >
-                    إعادة المحاولة
-                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isSigningIn}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="w-full min-h-[48px] px-5 py-3 text-sm sm:text-base font-medium text-white bg-black hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isSigningIn ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول بحساب Google'}
+                </button>
+              </div>
+            ) : isCheckingAdmin ? (
+              <div className="py-10 text-center text-sm text-neutral-600">
+                جاري التحقق من صلاحيات الإدارة...
+              </div>
+            ) : !isAdmin ? (
+              <div className="mt-6 space-y-5">
+                <div
+                  role="alert"
+                  className="p-4 border border-black bg-neutral-100 text-sm text-black rounded-lg leading-relaxed"
+                >
+                  الحساب المسجل ({currentUser.email || currentUser.uid}) لا يملك صلاحية الإدارة في
+                  قاعدة البيانات. يرجى تسجيل الدخول بحساب الإدارة المعتمد.
                 </div>
-              ) : (
-                <form onSubmit={handleAuthSubmit} className="mt-6 space-y-5">
-                  {passcodeConfigured === false && (
-                    <p className="text-sm text-neutral-700 leading-relaxed">
-                      لم يتم ضبط كلمة مرور الإدارة في إعدادات السيرفر بعد. أدخل كلمة المرور التي
-                      ترغب باعتمادها لإدارة الموقع ومزامنة الأجهزة.
-                    </p>
-                  )}
 
-                  <div>
-                    <label
-                      htmlFor="admin-passcode-input"
-                      className="block text-sm font-semibold text-black mb-2"
-                    >
-                      كلمة المرور
-                    </label>
-                    <input
-                      id="admin-passcode-input"
-                      type="password"
-                      autoFocus
-                      value={passcodeInput}
-                      onChange={(e) => {
-                        setPasscodeInput(e.target.value);
-                        setAuthError(null);
-                      }}
-                      placeholder="أدخل كلمة المرور..."
-                      className="w-full min-h-[48px] px-4 py-2.5 text-base text-black bg-white border border-black rounded-lg focus:outline-none focus:ring-2 focus:ring-black focus:ring-offset-2"
-                    />
-                  </div>
-
-                  {authError && (
-                    <div
-                      role="alert"
-                      className="p-3 border border-black bg-neutral-100 text-sm text-black rounded-lg"
-                    >
-                      {authError}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isSubmittingAuth}
-                    className="w-full min-h-[48px] px-5 py-3 text-sm sm:text-base font-medium text-white bg-black hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                {authError && (
+                  <div
+                    role="alert"
+                    className="p-3 border border-black bg-neutral-100 text-sm text-black rounded-lg"
                   >
-                    {isSubmittingAuth
-                      ? 'جاري التحقق...'
-                      : passcodeConfigured === false
-                        ? 'اعتماد كلمة المرور والدخول'
-                        : 'دخول'}
-                  </button>
-                </form>
-              )
+                    {authError}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="w-full min-h-[44px] px-4 py-2 text-sm font-medium text-black bg-white border border-black rounded-lg hover:bg-black hover:text-white transition-colors cursor-pointer"
+                >
+                  تسجيل الخروج وتبديل الحساب
+                </button>
+              </div>
             ) : (
               /* Authenticated Admin Panel */
               <div className="mt-6 space-y-6">
                 <div className="p-3.5 border border-neutral-300 rounded-xl text-xs sm:text-sm text-neutral-700 leading-relaxed">
-                  وضع الإدارة مفعّل على هذا الجهاز. أي تنقل أو إضافة صورة سيظهر فوراً على جميع
-                  الأجهزة الأخرى المتصلة بالموقع.
+                  وضع الإدارة مفعّل ({currentUser.email}). أي تنقل أو إضافة صورة سيُحفظ في
+                  Firebase ويظهر فوراً على جميع الأجهزة المتصلة.
                 </div>
 
                 {/* 5 Slot Selector */}
@@ -505,10 +463,10 @@ export function LoginAndAdminModal({
                         الملف المختار: {selectedFileName}
                       </p>
                     )}
-                    {selectedFileData && !isPreparingFile && (
+                    {preparedFile && !isPreparingFile && (
                       <div className="mt-3 border border-neutral-300 rounded-xl overflow-hidden bg-neutral-50">
                         <img
-                          src={selectedFileData}
+                          src={preparedFile.previewUrl}
                           alt="معاينة الصورة المختارة"
                           className="w-full max-h-44 object-contain"
                         />
@@ -594,7 +552,7 @@ export function LoginAndAdminModal({
                             <button
                               type="button"
                               disabled={deletingImageId === img.id}
-                              onClick={() => void handleDeleteClick(img.id)}
+                              onClick={() => void handleDeleteClick(img)}
                               className="min-h-[32px] px-2.5 py-1 text-xs font-medium text-black border border-black rounded hover:bg-black hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                             >
                               {deletingImageId === img.id ? 'جاري الحذف...' : 'حذف'}
@@ -609,7 +567,7 @@ export function LoginAndAdminModal({
                 <div className="pt-4 border-t border-neutral-200 flex justify-end">
                   <button
                     type="button"
-                    onClick={onLogout}
+                    onClick={() => void handleSignOut()}
                     className="min-h-[40px] px-4 py-2 text-xs sm:text-sm font-medium text-black bg-white border border-black rounded-lg hover:bg-black hover:text-white transition-colors cursor-pointer"
                   >
                     تسجيل الخروج

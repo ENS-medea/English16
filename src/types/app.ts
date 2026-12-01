@@ -4,6 +4,7 @@ export type PageView = 'home' | SlotId;
 export interface SlotImage {
   id: string;
   url: string;
+  storagePath?: string;
   caption: string;
   createdAt: number;
 }
@@ -29,3 +30,5 @@ export const MEMBER_SLOTS: MemberSlotConfig[] = [
   { id: 'fares', name: 'فارس كعوان' },
   { id: 'manar-qara', name: 'منار قارة برنو' },
 ];
+
+export const VALID_SLOTS: SlotId[] = ['manar-shmini', 'ahlam', 'alaa', 'fares', 'manar-qara'];

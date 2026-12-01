@@ -79,7 +79,9 @@ export function SlotImagesGallery({
                   <img
                     ref={(el) => {
                       if (el && el.complete && el.naturalWidth > 0 && !isLoaded) {
-                        setLoadedIds((prev) => ({ ...prev, [image.id]: true }));
+                        queueMicrotask(() => {
+                          setLoadedIds((prev) => (prev[image.id] ? prev : { ...prev, [image.id]: true }));
+                        });
                       }
                     }}
                     src={resolvedSrc}

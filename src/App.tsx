@@ -4,12 +4,27 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlaaPage, type AlaaNode } from './components/AlaaPage';
 import { FlowchartMemberPage, type FlowchartStep } from './components/FlowchartMemberPage';
 import { LoginAndAdminModal } from './components/LoginAndAdminModal';
 import { ManarQaraPage } from './components/ManarQaraPage';
 import { SimpleMemberPage } from './components/SimpleMemberPage';
+import {
+  auth,
+  formatFirebaseErrorAr,
+  initAnalyticsSafely,
+  testFirestoreConnection,
+} from './firebase';
+import {
+  checkUserIsAdmin,
+  createEmptySlotImages,
+  deleteSlotImageFromFirebase,
+  publishSyncNavigation,
+  subscribeSlotImages,
+  subscribeSyncNavigation,
+} from './services/firebaseAppService';
 import {
   MEMBER_SLOTS,
   type PageView,
@@ -36,26 +51,20 @@ const AHLAM_STEPS: FlowchartStep[] = [
   },
 ];
 
-const EMPTY_SLOT_IMAGES: Record<SlotId, SlotImage[]> = {
-  'manar-shmini': [],
-  ahlam: [],
-  alaa: [],
-  fares: [],
-  'manar-qara': [],
-};
-
 export default function App() {
   const [currentPage, setCurrentPage] = useState<PageView>('home');
   const [ahlamStepId, setAhlamStepId] = useState<string | null>(null);
   const [alaaNodeId, setAlaaNodeId] = useState<AlaaNode['id'] | null>(null);
   const [manarQaraStepId, setManarQaraStepId] = useState<string | null>(null);
 
-  const [slotImages, setSlotImages] = useState<Record<SlotId, SlotImage[]>>(EMPTY_SLOT_IMAGES);
+  const [slotImages, setSlotImages] = useState<Record<SlotId, SlotImage[]>>(createEmptySlotImages);
   const [isLoadingState, setIsLoadingState] = useState(true);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
-  // Admin auth token kept strictly in React memory (never localStorage/sessionStorage)
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isCheckingAdmin, setIsCheckingAdmin] = useState(false);
   const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
 
   const sessionIdRef = useRef<string>(
@@ -65,12 +74,12 @@ export default function App() {
   );
   const lastSyncTimestampRef = useRef<number>(0);
 
-  const applySyncNavigation = useCallback((syncState: SyncNavigationState, force = false) => {
+  const applySyncNavigation = useCallback((syncState: SyncNavigationState) => {
     if (syncState.sourceSessionId === sessionIdRef.current) {
       lastSyncTimestampRef.current = Math.max(lastSyncTimestampRef.current, syncState.updatedAt);
       return;
     }
-    if (!force && syncState.updatedAt <= lastSyncTimestampRef.current) {
+    if (syncState.updatedAt <= lastSyncTimestampRef.current) {
       return;
     }
     lastSyncTimestampRef.current = syncState.updatedAt;
@@ -81,106 +90,80 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const fetchInitialState = useCallback(async () => {
-    setIsLoadingState(true);
-    setServerError(null);
-    try {
-      const resp = await fetch('/api/state');
-      const text = await resp.text();
-      let data: {
-        slotImages?: Record<SlotId, SlotImage[]>;
-        syncState?: SyncNavigationState;
-        error?: string;
-      } = {};
-      try {
-        data = JSON.parse(text);
-      } catch {
-        throw new Error(`استجابة غير صالحة من الخادم (${resp.status}).`);
-      }
-
-      if (!resp.ok) {
-        throw new Error(data.error || `تعذر تحميل البيانات من الخادم (${resp.status}).`);
-      }
-
-      if (data.slotImages) {
-        setSlotImages(data.slotImages);
-      }
-      if (data.syncState) {
-        lastSyncTimestampRef.current = data.syncState.updatedAt;
-        setCurrentPage(data.syncState.currentPage);
-        setAhlamStepId(data.syncState.ahlamStepId);
-        setAlaaNodeId((data.syncState.alaaNodeId as AlaaNode['id'] | null) ?? null);
-        setManarQaraStepId(data.syncState.manarQaraStepId);
-      }
-    } catch (err) {
-      const msg =
-        err instanceof Error && err.message
-          ? err.message
-          : 'تعذر الاتصال بالخادم لتحميل البيانات.';
-      setServerError(msg);
-    } finally {
-      setIsLoadingState(false);
-    }
+  // Safe Analytics initialization (ignores blocked or unsupported environments)
+  useEffect(() => {
+    void initAnalyticsSafely();
   }, []);
 
+  // Firebase Auth & Admin verification listener
   useEffect(() => {
-    void fetchInitialState();
+    let cancelled = false;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (cancelled) return;
+      setCurrentUser(user);
+      if (!user) {
+        setIsAdmin(false);
+        setIsCheckingAdmin(false);
+        return;
+      }
 
-    const evtSource = new EventSource('/api/sync/stream');
-
-    evtSource.addEventListener('init', (event) => {
-      try {
-        const parsed = JSON.parse((event as MessageEvent).data) as {
-          slotImages?: Record<SlotId, SlotImage[]>;
-          syncState?: SyncNavigationState;
-        };
-        setServerError(null);
-        if (parsed.slotImages) {
-          setSlotImages(parsed.slotImages);
-        }
-        if (parsed.syncState) {
-          applySyncNavigation(parsed.syncState, false);
-        }
-      } catch {
-        // Ignore malformed SSE payloads
+      setIsCheckingAdmin(true);
+      const adminOk = await checkUserIsAdmin(user.uid, user.email, user.emailVerified);
+      if (!cancelled) {
+        setIsAdmin(adminOk);
+        setIsCheckingAdmin(false);
       }
     });
-
-    evtSource.addEventListener('navigation', (event) => {
-      try {
-        const syncState = JSON.parse((event as MessageEvent).data) as SyncNavigationState;
-        applySyncNavigation(syncState, true);
-      } catch {
-        // Ignore malformed SSE payloads
-      }
-    });
-
-    evtSource.addEventListener('images_update', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as {
-          slotImages?: Record<SlotId, SlotImage[]>;
-        };
-        if (payload.slotImages) {
-          setSlotImages(payload.slotImages);
-        }
-      } catch {
-        // Ignore malformed SSE payloads
-      }
-    });
-
-    evtSource.onerror = () => {
-      // Browser EventSource automatically retries; surface subtle notice only if initial load also failed
-    };
 
     return () => {
-      evtSource.close();
+      cancelled = true;
+      unsubscribe();
     };
-  }, [applySyncNavigation, fetchInitialState]);
-
-  const handleSessionExpired = useCallback((reason?: string) => {
-    setAdminToken(null);
-    setServerError(reason || 'انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً.');
   }, []);
+
+  // Firestore real-time connection & subscriptions
+  useEffect(() => {
+    let active = true;
+    setIsLoadingState(true);
+    setServerError(null);
+
+    void testFirestoreConnection().then((res) => {
+      if (active && !res.ok && res.errorMessage) {
+        setServerError(res.errorMessage);
+      }
+    });
+
+    const unsubImages = subscribeSlotImages(
+      (grouped) => {
+        if (!active) return;
+        setSlotImages(grouped);
+        setIsLoadingState(false);
+        setServerError(null);
+      },
+      (friendlyMessage) => {
+        if (!active) return;
+        setIsLoadingState(false);
+        setServerError(friendlyMessage);
+      }
+    );
+
+    const unsubSync = subscribeSyncNavigation(
+      (syncState) => {
+        if (!active) return;
+        applySyncNavigation(syncState);
+      },
+      (friendlyMessage) => {
+        if (!active) return;
+        setServerError(friendlyMessage);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubImages();
+      unsubSync();
+    };
+  }, [applySyncNavigation, retryToken]);
 
   const broadcastNavigationIfAdmin = useCallback(
     async (next: {
@@ -189,44 +172,18 @@ export default function App() {
       alaaNodeId: AlaaNode['id'] | null;
       manarQaraStepId: string | null;
     }) => {
-      if (!adminToken) return;
+      if (!currentUser || !isAdmin) return;
       try {
-        const resp = await fetch('/api/sync/navigate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: JSON.stringify({
-            ...next,
-            sourceSessionId: sessionIdRef.current,
-          }),
+        await publishSyncNavigation({
+          ...next,
+          sourceSessionId: sessionIdRef.current,
         });
-
-        if (resp.status === 401) {
-          handleSessionExpired('انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً لمزامنة الأجهزة.');
-          return;
-        }
-
-        if (!resp.ok) {
-          const body = (await resp.json().catch(() => ({}))) as { error?: string };
-          setServerError(body.error || 'تعذر مزامنة الحركة مع الخادم.');
-          return;
-        }
-
-        const data = (await resp.json()) as { syncState?: SyncNavigationState };
-        if (data.syncState) {
-          lastSyncTimestampRef.current = Math.max(
-            lastSyncTimestampRef.current,
-            data.syncState.updatedAt
-          );
-        }
         setServerError(null);
-      } catch {
-        setServerError('تعذر الاتصال بالخادم لمزامنة التنقل مع الأجهزة الأخرى.');
+      } catch (error) {
+        setServerError(formatFirebaseErrorAr(error, 'تعذر مزامنة التنقل مع قاعدة البيانات.'));
       }
     },
-    [adminToken, handleSessionExpired]
+    [currentUser, isAdmin]
   );
 
   const navigateToPage = (page: PageView) => {
@@ -280,47 +237,21 @@ export default function App() {
     });
   };
 
-  const handleDeleteImage = async (slotId: SlotId, imageId: string) => {
-    if (!adminToken) return;
+  const handleDeleteImage = async (_slotId: SlotId, image: SlotImage) => {
+    if (!currentUser || !isAdmin) return;
     try {
-      const resp = await fetch(`/api/slots/${slotId}/images/${encodeURIComponent(imageId)}`, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${adminToken}`,
-        },
-      });
-
-      if (resp.status === 401) {
-        handleSessionExpired('انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجدداً.');
-        return;
-      }
-
-      const data = (await resp.json().catch(() => ({}))) as {
-        images?: SlotImage[];
-        error?: string;
-      };
-
-      if (!resp.ok || !data.images) {
-        setServerError(data.error || 'تعذر حذف الصورة من الخادم.');
-        return;
-      }
-
-      setSlotImages((prev) => ({ ...prev, [slotId]: data.images! }));
+      await deleteSlotImageFromFirebase(image);
       setServerError(null);
-    } catch {
-      setServerError('تعذر الاتصال بالخادم أثناء حذف الصورة.');
+    } catch (error) {
+      setServerError(formatFirebaseErrorAr(error, 'تعذر حذف الصورة من قاعدة البيانات.'));
+      throw error;
     }
   };
 
-  const handleLogout = async () => {
-    if (adminToken) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
-    }
-    setAdminToken(null);
-    setIsAdminModalOpen(false);
+  const handleDeleteImageById = (slotId: SlotId, imageId: string) => {
+    const target = (slotImages[slotId] ?? []).find((img) => img.id === imageId);
+    if (!target) return;
+    void handleDeleteImage(slotId, target).catch(() => {});
   };
 
   return (
@@ -331,16 +262,16 @@ export default function App() {
           type="button"
           onClick={() => setIsAdminModalOpen(true)}
           className={`min-h-[40px] px-4 py-2 text-xs sm:text-sm font-medium border border-black rounded-lg transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 ${
-            adminToken
+            currentUser && isAdmin
               ? 'bg-black text-white hover:bg-neutral-800'
               : 'bg-white text-black hover:bg-black hover:text-white'
           }`}
         >
-          {adminToken ? 'إدارة الصور' : 'تسجيل الدخول'}
+          {currentUser && isAdmin ? 'إدارة الصور' : 'تسجيل الدخول'}
         </button>
       </div>
 
-      {/* Explicit Server / Network Error Notice */}
+      {/* Explicit Server / Firebase Error Notice */}
       {serverError && (
         <div
           role="alert"
@@ -350,7 +281,7 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void fetchInitialState()}
+              onClick={() => setRetryToken((prev) => prev + 1)}
               className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-white bg-black hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer"
             >
               إعادة المحاولة
@@ -416,8 +347,8 @@ export default function App() {
             <SimpleMemberPage
               memberName="منار شميني"
               images={slotImages['manar-shmini']}
-              isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => void handleDeleteImage('manar-shmini', imageId)}
+              isAdmin={isAdmin}
+              onDeleteImage={(imageId) => handleDeleteImageById('manar-shmini', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -440,8 +371,8 @@ export default function App() {
               selectedStepId={ahlamStepId}
               onSelectStep={handleSelectAhlamStep}
               images={slotImages.ahlam}
-              isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => void handleDeleteImage('ahlam', imageId)}
+              isAdmin={isAdmin}
+              onDeleteImage={(imageId) => handleDeleteImageById('ahlam', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -460,8 +391,8 @@ export default function App() {
               activeNodeId={alaaNodeId}
               onSelectNode={handleSelectAlaaNode}
               images={slotImages.alaa}
-              isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => void handleDeleteImage('alaa', imageId)}
+              isAdmin={isAdmin}
+              onDeleteImage={(imageId) => handleDeleteImageById('alaa', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -479,8 +410,8 @@ export default function App() {
             <SimpleMemberPage
               memberName="فارس كعوان"
               images={slotImages.fares}
-              isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => void handleDeleteImage('fares', imageId)}
+              isAdmin={isAdmin}
+              onDeleteImage={(imageId) => handleDeleteImageById('fares', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -499,8 +430,8 @@ export default function App() {
               selectedId={manarQaraStepId}
               onSelectItem={handleSelectManarQaraStep}
               images={slotImages['manar-qara']}
-              isAdmin={Boolean(adminToken)}
-              onDeleteImage={(imageId) => void handleDeleteImage('manar-qara', imageId)}
+              isAdmin={isAdmin}
+              onDeleteImage={(imageId) => handleDeleteImageById('manar-qara', imageId)}
               onBack={() => navigateToPage('home')}
             />
           </motion.div>
@@ -509,18 +440,11 @@ export default function App() {
 
       <LoginAndAdminModal
         isOpen={isAdminModalOpen}
-        adminToken={adminToken}
+        currentUser={currentUser}
+        isAdmin={isAdmin}
+        isCheckingAdmin={isCheckingAdmin}
         slotImages={slotImages}
         onClose={() => setIsAdminModalOpen(false)}
-        onAuthenticated={(token) => {
-          setAdminToken(token);
-          setServerError(null);
-        }}
-        onSessionExpired={(reason) => handleSessionExpired(reason)}
-        onLogout={handleLogout}
-        onImageAdded={(slotId, images) =>
-          setSlotImages((prev) => ({ ...prev, [slotId]: images }))
-        }
         onDeleteImage={handleDeleteImage}
         onNavigateToSlot={(slotId) => navigateToPage(slotId)}
       />

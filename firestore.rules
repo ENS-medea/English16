@@ -1,0 +1,153 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'clastyzoom2@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSlotId(slotId) {
+      return slotId in ['manar-shmini', 'ahlam', 'alaa', 'fares', 'manar-qara'];
+    }
+
+    function isValidPage(page) {
+      return page == 'home' || isValidSlotId(page);
+    }
+
+    function isValidOptionalStepId(val) {
+      return val == null || (val is string && val.size() <= 64 && val.matches('^[a-zA-Z0-9_-]+$'));
+    }
+
+    function isValidSlotImage(data, imageId) {
+      return data.keys().hasAll(['id', 'slotId', 'url', 'storagePath', 'caption', 'authorUid', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'slotId', 'url', 'storagePath', 'caption', 'authorUid', 'createdAt']) &&
+        data.id is string &&
+        data.id == imageId &&
+        isValidId(data.id) &&
+        data.slotId is string &&
+        isValidSlotId(data.slotId) &&
+        data.url is string &&
+        data.url.size() > 8 &&
+        data.url.size() <= 2048 &&
+        data.url.matches('^https://.+') &&
+        data.storagePath is string &&
+        data.storagePath.size() <= 512 &&
+        data.caption is string &&
+        data.caption.size() <= 120 &&
+        data.authorUid is string &&
+        isValidId(data.authorUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSyncState(data) {
+      return data.keys().hasAll(['currentPage', 'ahlamStepId', 'alaaNodeId', 'manarQaraStepId', 'sourceSessionId', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['currentPage', 'ahlamStepId', 'alaaNodeId', 'manarQaraStepId', 'sourceSessionId', 'updatedByUid', 'updatedAt']) &&
+        data.currentPage is string &&
+        isValidPage(data.currentPage) &&
+        isValidOptionalStepId(data.ahlamStepId) &&
+        isValidOptionalStepId(data.alaaNodeId) &&
+        isValidOptionalStepId(data.manarQaraStepId) &&
+        data.sourceSessionId is string &&
+        data.sourceSessionId.size() > 0 &&
+        data.sourceSessionId.size() <= 64 &&
+        data.sourceSessionId.matches('^[a-zA-Z0-9_-]+$') &&
+        data.updatedByUid is string &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAdminMember(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        data.uid is string &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        data.email is string &&
+        data.email.size() > 3 &&
+        data.email.size() <= 254 &&
+        data.role == 'admin' &&
+        data.createdAt == request.time;
+    }
+
+    match /slot_images/{imageId} {
+      allow get: if isValidId(imageId);
+      allow list: if resource.data.slotId in ['manar-shmini', 'ahlam', 'alaa', 'fares', 'manar-qara'];
+      allow create: if isAdmin() &&
+        isValidId(imageId) &&
+        isValidSlotImage(incoming(), imageId) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(imageId) &&
+        isValidSlotImage(incoming(), imageId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['caption']) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(imageId);
+    }
+
+    match /app_state/{stateId} {
+      allow get: if isValidId(stateId) && stateId == 'sync';
+      allow list: if false;
+      allow create: if isAdmin() && stateId == 'sync' && isValidSyncState(incoming());
+      allow update: if isAdmin() &&
+        stateId == 'sync' &&
+        isValidSyncState(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'currentPage',
+          'ahlamStepId',
+          'alaaNodeId',
+          'manarQaraStepId',
+          'sourceSessionId',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(userId) && isValidAdminMember(incoming(), userId);
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    match /test/connection {
+      allow get: if request.time != null;
+      allow list, write: if false;
+    }
+  }
+}

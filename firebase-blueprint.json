@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "SlotImage": {
+      "title": "SlotImage",
+      "description": "An uploaded image assigned to one of the five member presentation slots.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier matching the Firestore document ID.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "slotId": {
+          "type": "string",
+          "description": "Target member slot identifier.",
+          "enum": ["manar-shmini", "ahlam", "alaa", "fares", "manar-qara"]
+        },
+        "url": {
+          "type": "string",
+          "description": "HTTPS download URL of the stored image.",
+          "maxLength": 2048,
+          "pattern": "^https://.+"
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "Firebase Storage path when stored in Firebase Storage (empty for external HTTPS URLs).",
+          "maxLength": 512
+        },
+        "caption": {
+          "type": "string",
+          "description": "Optional short caption for the image.",
+          "maxLength": 120
+        },
+        "authorUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the verified admin who uploaded the image.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned creation timestamp."
+        }
+      },
+      "required": ["id", "slotId", "url", "storagePath", "caption", "authorUid", "createdAt"]
+    },
+    "SyncNavigationState": {
+      "title": "SyncNavigationState",
+      "description": "Shared real-time navigation state synchronized across all connected devices.",
+      "type": "object",
+      "properties": {
+        "currentPage": {
+          "type": "string",
+          "description": "Currently active page view.",
+          "enum": ["home", "manar-shmini", "ahlam", "alaa", "fares", "manar-qara"]
+        },
+        "ahlamStepId": {
+          "type": "string",
+          "description": "Optional active step ID on Ahlam page.",
+          "maxLength": 64
+        },
+        "alaaNodeId": {
+          "type": "string",
+          "description": "Optional active node ID on Alaa page.",
+          "maxLength": 64
+        },
+        "manarQaraStepId": {
+          "type": "string",
+          "description": "Optional active item ID on Manar Qara page.",
+          "maxLength": 64
+        },
+        "sourceSessionId": {
+          "type": "string",
+          "description": "Client tab session identifier that initiated the navigation update.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the verified admin who broadcast the navigation update.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned timestamp of the latest navigation update."
+        }
+      },
+      "required": ["currentPage", "sourceSessionId", "updatedByUid", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Explicit admin membership record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address of the admin.",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "description": "Role label.",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-assigned creation timestamp."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/slot_images/{imageId}": {
+      "schema": {
+        "$ref": "#/entities/SlotImage"
+      },
+      "description": "Publicly readable gallery images per member slot; writable only by verified admins."
+    },
+    "/app_state/{stateId}": {
+      "schema": {
+        "$ref": "#/entities/SyncNavigationState"
+      },
+      "description": "Singleton real-time navigation sync state document at /app_state/sync."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminMember"
+      },
+      "description": "Admin allowlist records checked by Firestore rules."
+    }
+  }
+}
